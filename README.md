@@ -15,9 +15,16 @@ the score).
 
 ## Strategy
 
-Tiny-notional trend following on eight liquid USD perpetuals — BTC, ETH,
-SOL, HYPE, XRP, DOGE, ADA and LINK (`<BASE>-PERP.HYPERLIQUID`, always
-`asset_class: "crypto"` — perpetuals only, never spot).
+Tiny-notional trend following on the seven USD perpetuals predicted.gg
+actually lists — BTC, ETH, SOL, HYPE, XRP, NEAR and ZEC
+(`<BASE>-PERP.HYPERLIQUID`, always `asset_class: "crypto"` — perpetuals
+only, never spot; DOGE/ADA/LINK perps return `unknown_symbol` on the
+venue). Each live cycle the bot fetches
+`GET /v1/instruments?asset_class=crypto`, intersects it with that
+candidate list, and takes each symbol's `qty_increment`/`min_qty` from
+the venue; keyless dry-runs (and a failed instruments fetch) fall back to
+baked-in increments verified live: BTC 0.00001, ETH 0.0001, SOL 0.01,
+HYPE 0.01, XRP 1, NEAR 0.1, ZEC 0.01.
 
 - **Signal.** Hourly candles come from Hyperliquid's public API (no key;
   predicted.gg serves no market prices). For each symbol the bot compares
@@ -31,20 +38,20 @@ SOL, HYPE, XRP, DOGE, ADA and LINK (`<BASE>-PERP.HYPERLIQUID`, always
   flat (no new open, and an open position closes) until the trend is
   actually separated.
 - **Sizing.** Each position targets **2.5% of account equity** ($2,500 per
-  symbol on the $100,000 paper account), so gross exposure is at most ~20%
-  of equity and effective leverage is far below 1x, even though the venue
+  symbol on the $100,000 paper account), so gross exposure is at most
+  ~17.5% of equity and effective leverage is far below 1x, even though the venue
   caps leverage at 5x. A single order is also far under the venue's
   25%-of-equity per-order limit.
 - **Rebalancing.** The bot checks every 15 minutes. A signal side change
   (open, close to flat, or flip) always trades immediately; flips close the
-  old position with an exact-quantity order before opening the new one.
+  old position with a quantity order before opening the new one.
   When the side is unchanged, it rebalances only once the held notional
   has drifted more than **20%** from target, and at most **once per symbol
   per 6 hours** for such drift-only rebalances (the last accepted order
   time per symbol is persisted in the state file, so the cooldown survives
   restarts).
 - **Fill gate.** The entry needs at least 10 in-window fills, which three
-  slow-flipping symbols could easily miss. Eight symbols give up to eight
+  slow-flipping symbols could easily miss. Seven symbols give up to seven
   opening fills, and the 20% drift band then turns ordinary weekly price
   moves into further rebalancing fills (plus any signal flips), while the
   6-hour cooldown and tiny sizing keep the extra turnover's fees, funding
@@ -64,7 +71,7 @@ MPPM at gamma = 10 is roughly mean return minus `(gamma/2) * variance`
 (5 * sigma^2), annualized. At that risk aversion, variance is the enemy:
 doubling position size doubles expected return but quadruples the variance
 penalty, so the score-maximising size is much smaller than a raw-profit
-contest would suggest. Keeping gross exposure under ~20% of equity makes
+contest would suggest. Keeping gross exposure under ~17.5% of equity makes
 daily equity moves a small fraction of a percent even on violent crypto
 days, so the variance term stays negligible and almost any genuine trend
 capture shows up as positive score. The same sizing makes liquidation
@@ -125,9 +132,15 @@ environment at run time only.
 
 Orders are market orders with `time_in_force: "gtc"` and
 `asset_class: "crypto"`. Buys that open or add to a long carry a USD
-`notional`; sells carry an exact coin `qty`, so a short open is
-sell+qty and a short close (full or partial drift trim) is buy+qty with
-the held quantity, ending the position precisely flat. Before ordering,
+`notional`; sells carry a coin `qty`, so a short open is sell+qty and a
+short close (full or partial drift trim) is buy+qty. The venue refuses
+any `qty` that is not an exact multiple of the symbol's `qty_increment`
+(e.g. an 8-decimal SOL quantity), so **every qty-shaped order — short
+opens, closes and trims — is rounded down to the increment** (Decimal
+arithmetic, plain notation, never exponent form) and skipped if the
+rounded qty falls below `min_qty` or $5 notional. A held quantity is
+normally already an increment multiple, so closes still end the position
+precisely flat. Before ordering,
 the bot reads `GET /v1/account` for equity (the `equity` field) and
 `GET /v1/positions` for current holdings (`{"items": [...]}`), so
 restarts reconcile against the venue rather than local state.

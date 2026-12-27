@@ -2,8 +2,8 @@
 """Live bot for the predicted-perps-week-01 make.fun bounty.
 
 Strategy in one paragraph: hold very small trend-following positions in
-eight liquid USD perpetuals (BTC, ETH, SOL, HYPE, XRP, DOGE, ADA, LINK)
-on predicted.gg. Every cycle the bot pulls hourly candles from
+the seven USD perpetuals predicted.gg actually lists (BTC, ETH, SOL,
+HYPE, XRP, NEAR, ZEC; DOGE/ADA/LINK perps are unknown_symbol there). Every cycle the bot pulls hourly candles from
 Hyperliquid's public API (no key needed; predicted.gg itself serves no
 market prices) and computes a fast/slow EMA crossover (12h vs 48h) plus
 the trailing 24h return. A symbol is held long only when both agree
@@ -11,14 +11,14 @@ upward, short only when both agree downward, and flat otherwise; the
 EMA separation must also exceed 0.25 x ATR(24h), so a barely-crossed
 EMA pair in chop opens nothing (whipsaw filter). Each
 position targets 2.5% of account equity, so gross exposure never exceeds
-about 20% of equity and effective leverage stays far below 1x even though
+about 17.5% of equity and effective leverage stays far below 1x even though
 the venue allows 5x. That sizing is deliberate: the race is scored by
 annualized MPPM at gamma=10, which punishes daily variance hard, and a
 single liquidation floors the score, so the bot trades a little return
 for a very smooth equity curve. The wider universe and a 20% drift band
 (with a 6-hour per-symbol cooldown on drift-only rebalances; signal
 changes always trade) exist for the other gate: at least 10 in-window
-fills. Eight symbols give up to eight opening fills, and price moves
+fills. Seven symbols give up to seven opening fills, and price moves
 over the week then generate drift rebalances and signal flips on top,
 instead of relying on three symbols flipping often enough.
 
@@ -50,27 +50,42 @@ import time
 import urllib.error
 import urllib.request
 from datetime import datetime, timezone
+from decimal import Decimal, InvalidOperation, ROUND_FLOOR
 from pathlib import Path
 
 # --- strategy constants -----------------------------------------------------
 
-# (predicted.gg symbol, Hyperliquid coin) pairs. Perpetuals only: a spot
-# fill would be out of class and fail the entry.
+# Candidate (predicted.gg symbol, Hyperliquid coin) pairs: the seven
+# perpetuals the venue actually lists (verified live; DOGE/ADA/LINK perps
+# return unknown_symbol). Perpetuals only: a spot fill would be out of
+# class and fail the entry. Live cycles intersect this list with
+# GET /v1/instruments?asset_class=crypto and take qty_increment/min_qty
+# from the venue; the baked-in values below (also verified live) are the
+# keyless dry-run / fetch-failure fallback. Baked min_qty = one increment.
 MARKETS = [
     ("BTC-PERP.HYPERLIQUID", "BTC"),
     ("ETH-PERP.HYPERLIQUID", "ETH"),
     ("SOL-PERP.HYPERLIQUID", "SOL"),
     ("HYPE-PERP.HYPERLIQUID", "HYPE"),
     ("XRP-PERP.HYPERLIQUID", "XRP"),
-    ("DOGE-PERP.HYPERLIQUID", "DOGE"),
-    ("ADA-PERP.HYPERLIQUID", "ADA"),
-    ("LINK-PERP.HYPERLIQUID", "LINK"),
+    ("NEAR-PERP.HYPERLIQUID", "NEAR"),
+    ("ZEC-PERP.HYPERLIQUID", "ZEC"),
 ]
+# symbol -> (qty_increment, min_qty), as decimal strings.
+BAKED_INSTRUMENTS = {
+    "BTC-PERP.HYPERLIQUID": ("0.00001", "0.00001"),
+    "ETH-PERP.HYPERLIQUID": ("0.0001", "0.0001"),
+    "SOL-PERP.HYPERLIQUID": ("0.01", "0.01"),
+    "HYPE-PERP.HYPERLIQUID": ("0.01", "0.01"),
+    "XRP-PERP.HYPERLIQUID": ("1", "1"),
+    "NEAR-PERP.HYPERLIQUID": ("0.1", "0.1"),
+    "ZEC-PERP.HYPERLIQUID": ("0.01", "0.01"),
+}
 ASSET_CLASS = "crypto"
 TIME_IN_FORCE = "gtc"
 
 TARGET_FRAC = 0.025       # target notional per symbol, as a fraction of equity
-                          # (8 symbols -> gross exposure at most ~20% of equity)
+                          # (7 symbols -> gross exposure at most ~17.5% of equity)
 DRIFT_TOLERANCE = 0.20    # rebalance when notional drifts >20% from target
 DRIFT_COOLDOWN_SECONDS = 6 * 3600  # min gap between drift-only orders/symbol;
                                    # signal side changes ignore the cooldown
@@ -140,6 +155,95 @@ class PredictedClient:
     def place_order(self, order: dict) -> dict:
         return http_json(f"{self.base_url}/v1/orders", payload=order,
                          headers=self._headers)
+
+    def instruments(self):
+        return http_json(
+            f"{self.base_url}/v1/instruments?asset_class={ASSET_CLASS}",
+            headers=self._headers)
+
+
+def _positive_decimal(value) -> Decimal | None:
+    try:
+        number = Decimal(str(value))
+    except (InvalidOperation, ValueError):
+        return None
+    return number if number.is_finite() and number > 0 else None
+
+
+def baked_spec(symbol: str) -> tuple[Decimal, Decimal]:
+    """(qty_increment, min_qty) fallback for a candidate symbol."""
+    increment, min_qty = BAKED_INSTRUMENTS.get(symbol, ("0.00000001", "0"))
+    return Decimal(increment), Decimal(min_qty)
+
+
+def parse_instruments(payload) -> dict[str, tuple[Decimal, Decimal]]:
+    """Candidate symbol -> (qty_increment, min_qty) from an instruments reply.
+
+    Tolerates the list living under items/instruments/data/results (or being
+    the body itself) and snake_case or camelCase field names; a missing or
+    unusable increment/min_qty falls back to the baked-in value for that
+    symbol rather than dropping a listed market.
+    """
+    items = payload
+    if isinstance(payload, dict):
+        for key in ("items", "instruments", "data", "results"):
+            if isinstance(payload.get(key), list):
+                items = payload[key]
+                break
+    specs: dict[str, tuple[Decimal, Decimal]] = {}
+    if not isinstance(items, list):
+        return specs
+    candidates = {symbol for symbol, _ in MARKETS}
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        symbol = str(item.get("symbol") or "").strip()
+        if symbol not in candidates:
+            continue
+        baked_increment, baked_min = baked_spec(symbol)
+        increment = next(
+            (parsed for parsed in (
+                _positive_decimal(item.get(field)) for field in
+                ("qty_increment", "qtyIncrement", "increment",
+                 "qty_step", "step_size")) if parsed is not None),
+            baked_increment)
+        min_qty = next(
+            (parsed for parsed in (
+                _positive_decimal(item.get(field)) for field in
+                ("min_qty", "minQty", "minimum_qty")) if parsed is not None),
+            baked_min)
+        specs[symbol] = (increment, min_qty)
+    return specs
+
+
+def resolve_markets(client: PredictedClient | None) -> list[tuple]:
+    """(symbol, coin, qty_increment, min_qty) rows to trade this cycle.
+
+    Live: intersect the candidate list with the venue's crypto instruments
+    and use the venue's increments. Keyless (dry-run), a failed fetch, or a
+    reply naming none of the candidates falls back to the baked-in specs
+    for all seven, so a parsing surprise cannot silently empty the universe
+    (worst case the venue refuses an order and it is logged).
+    """
+    if client is not None:
+        try:
+            specs = parse_instruments(client.instruments())
+        except RuntimeError as exc:
+            log(f"instruments fetch failed ({exc}); "
+                "using baked-in qty increments")
+            specs = {}
+        if specs:
+            rows = [(symbol, coin, *specs[symbol])
+                    for symbol, coin in MARKETS if symbol in specs]
+            dropped = [symbol for symbol, _ in MARKETS if symbol not in specs]
+            log(f"venue instruments: trading {len(rows)} perp(s) "
+                f"{','.join(row[0] for row in rows)}"
+                + (f"; not listed, skipped: {','.join(dropped)}" if dropped
+                   else ""))
+            return rows
+        log("instruments reply named no candidate perp; "
+            "using baked-in qty increments")
+    return [(symbol, coin, *baked_spec(symbol)) for symbol, coin in MARKETS]
 
 
 # --- market data (Hyperliquid public API, no key) ----------------------------
@@ -310,15 +414,60 @@ def signed_qty(positions: list, symbol: str) -> float:
     return 0.0
 
 
-def format_qty(qty: float) -> str:
-    """Quantity string trimmed of trailing zeros, 8 decimal places max."""
+def round_qty_down(qty, increment) -> Decimal:
+    """|qty| floored to a whole multiple of the venue qty_increment.
+
+    Decimal arithmetic throughout: float division would turn e.g. a SOL
+    41.87 into 4186.999... increments and floor it to 41.86. The venue
+    refuses any qty that is not an exact increment multiple
+    (qty_increment error), so every qty-shaped order goes through here.
+    """
+    step = _positive_decimal(increment)
+    amount = abs(Decimal(str(qty)))
+    if step is None:
+        return amount
+    return (amount / step).to_integral_value(rounding=ROUND_FLOOR) * step
+
+
+def format_decimal_qty(amount: Decimal) -> str:
+    """Plain decimal string, no exponent, no trailing zeros (41.87, 1234)."""
+    if amount == 0:
+        return "0"
+    return format(amount.normalize(), "f")
+
+
+def format_qty(qty: float, increment=None) -> str:
+    """Qty string floored to `increment` when given, else 8dp trimmed."""
+    if increment is not None:
+        return format_decimal_qty(round_qty_down(qty, increment))
     text = f"{abs(qty):.8f}".rstrip("0").rstrip(".")
     return text if text else "0"
 
 
+def qty_order(symbol: str, side: str, raw_qty: float, price: float,
+              increment: Decimal, min_qty: Decimal) -> dict | None:
+    """Market qty order floored to the increment, or None to skip it.
+
+    Skips when the floored qty is below the venue min_qty or worth less
+    than MIN_ORDER_USD, so dust never reaches the venue as a refusal.
+    """
+    qty = round_qty_down(raw_qty, increment)
+    if qty < min_qty or qty * Decimal(str(price)) < Decimal(str(MIN_ORDER_USD)):
+        return None
+    return {
+        "symbol": symbol,
+        "asset_class": ASSET_CLASS,
+        "side": side,
+        "type": "market",
+        "qty": format_decimal_qty(qty),
+        "time_in_force": TIME_IN_FORCE,
+    }
+
+
 def plan_orders(symbol: str, price: float, equity: float, side: int,
                 current_qty: float, now: float | None = None,
-                last_order_at: float | None = None) -> list[dict]:
+                last_order_at: float | None = None,
+                qty_increment=None, min_qty=None) -> list[dict]:
     """Orders (without client_order_id) moving the position to target.
 
     Target notional is side * 2.5% of equity. A signal side change (open,
@@ -328,13 +477,22 @@ def plan_orders(symbol: str, price: float, equity: float, side: int,
     6 hours (`last_order_at` is the persisted time of the last accepted
     order for the symbol): frequent enough that price moves over the
     week accumulate the fills the entry gate requires, rare enough that
-    turnover and funding churn stay small. A flip is sent as an exact-qty
-    close followed by a fresh open, so no order ever crosses through zero
-    with an approximate size. Opens follow the venue's documented shapes:
+    turnover and funding churn stay small. A flip is sent as a close
+    followed by a fresh open, so no order ever crosses through zero with
+    an approximate size. Opens follow the venue's documented shapes:
     buys carry a USD `notional`, sells carry a coin `qty` (so a short open
-    is sell+qty and a short close is buy+qty); closes always carry the
-    exact held `qty` so the position ends precisely flat.
+    is sell+qty and a short close is buy+qty). Every qty-shaped order —
+    short opens, closes and trims alike — is floored to the symbol's
+    qty_increment (the venue refuses finer quantities) and skipped if the
+    floored qty is under min_qty or MIN_ORDER_USD; a held qty is normally
+    already an increment multiple, so closes still end precisely flat.
+    `qty_increment`/`min_qty` default to the baked-in spec for the symbol.
     """
+    baked_increment, baked_min = baked_spec(symbol)
+    increment = _positive_decimal(qty_increment) or baked_increment
+    minimum = _positive_decimal(min_qty)
+    if minimum is None:
+        minimum = baked_min if min_qty is None else Decimal(0)
     target_notional = side * TARGET_FRAC * equity
     current_notional = current_qty * price
     current_side = (current_notional > 0) - (current_notional < 0)
@@ -352,38 +510,34 @@ def plan_orders(symbol: str, price: float, equity: float, side: int,
                 return []
 
     orders: list[dict] = []
-    remaining_notional = target_notional
     closed = False
 
     # Close first when flipping or going flat.
     if current_qty != 0 and (side == 0 or side != current_side):
-        closed = True
-        orders.append({
-            "symbol": symbol,
-            "asset_class": ASSET_CLASS,
-            "side": "sell" if current_qty > 0 else "buy",
-            "type": "market",
-            "qty": format_qty(current_qty),
-            "time_in_force": TIME_IN_FORCE,
-        })
-        remaining_notional = target_notional
+        close = qty_order(symbol, "sell" if current_qty > 0 else "buy",
+                          current_qty, price, increment, minimum)
+        if close is not None:
+            closed = True
+            orders.append(close)
+            remaining_notional = target_notional
+        else:
+            # Held qty is dust under min_qty/MIN_ORDER_USD: skip the close
+            # and let the delta order below net it out (or, going flat,
+            # fall under MIN_ORDER_USD and send nothing).
+            remaining_notional = target_notional - current_notional
     else:
         remaining_notional = target_notional - current_notional
 
     # Then open or top up toward the target. A buy that only trims an open
     # short (drift rebalance, no full close above) is a partial close, so
-    # it carries exact qty like every other short close; a fresh long open
-    # or top-up carries USD notional.
+    # it carries qty like every other short close; a fresh long open or
+    # top-up carries USD notional.
     if abs(remaining_notional) >= MIN_ORDER_USD:
         if remaining_notional > 0 and current_qty < 0 and not closed:
-            orders.append({
-                "symbol": symbol,
-                "asset_class": ASSET_CLASS,
-                "side": "buy",
-                "type": "market",
-                "qty": format_qty(remaining_notional / price),
-                "time_in_force": TIME_IN_FORCE,
-            })
+            trim = qty_order(symbol, "buy", remaining_notional / price,
+                             price, increment, minimum)
+            if trim is not None:
+                orders.append(trim)
         elif remaining_notional > 0:
             orders.append({
                 "symbol": symbol,
@@ -394,14 +548,10 @@ def plan_orders(symbol: str, price: float, equity: float, side: int,
                 "time_in_force": TIME_IN_FORCE,
             })
         else:
-            orders.append({
-                "symbol": symbol,
-                "asset_class": ASSET_CLASS,
-                "side": "sell",
-                "type": "market",
-                "qty": format_qty(remaining_notional / price),
-                "time_in_force": TIME_IN_FORCE,
-            })
+            open_short = qty_order(symbol, "sell", remaining_notional / price,
+                                   price, increment, minimum)
+            if open_short is not None:
+                orders.append(open_short)
     return orders
 
 
@@ -423,8 +573,9 @@ def run_cycle(client: PredictedClient | None, commit8: str,
         log(f"equity ${equity:,.2f}, {len(positions)} open position row(s)")
 
     mids = fetch_mid_prices()
+    markets = resolve_markets(None if dry_run else client)
 
-    for symbol, coin in MARKETS:
+    for symbol, coin, qty_increment, min_qty in markets:
         try:
             candles = fetch_hourly_candles(coin)
         except RuntimeError as exc:
@@ -454,7 +605,8 @@ def run_cycle(client: PredictedClient | None, commit8: str,
 
         planned = plan_orders(symbol, price, equity, side, held_qty,
                               now=time.time(),
-                              last_order_at=state.last_order_at.get(symbol))
+                              last_order_at=state.last_order_at.get(symbol),
+                              qty_increment=qty_increment, min_qty=min_qty)
         for order in planned:
             order = {"client_order_id": state.next_id(commit8), **order}
             size = (f"${order['notional']}" if "notional" in order
